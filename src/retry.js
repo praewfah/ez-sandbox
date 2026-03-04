@@ -4,6 +4,7 @@
  */
 
 /**
+ * คำนวณ delay ก่อน retry รอบถัดไป — exponential: 500ms, 1s, 2s, 4s, ...
  * @param {number} attempt - 0-based attempt index
  * @returns {number} delay in ms
  */
@@ -13,16 +14,18 @@ function delayMs(attempt) {
 }
 
 /**
+ * เช็คว่า HTTP status ควร retry หรือไม่ — 5xx (server error) และ 429 (rate limit) retry ได้
  * @param {Response} res
  * @returns {boolean} true ถ้าเป็น error ที่ควร retry (5xx, 429)
  */
 function isRetryableStatus(res) {
-  if (!res) return true; // network error
+  if (!res) return true; // network error — ไม่มี response
   const s = res.status;
   return s >= 500 || s === 429;
 }
 
 /**
+ * เช็คว่า error เป็น transient (ชั่วคราว) หรือไม่ — network timeout, connection reset ฯลฯ
  * @param {Error} err
  * @returns {boolean} true ถ้าเป็น transient (network ฯลฯ)
  */
@@ -52,8 +55,8 @@ export async function fetchWithRetry(fn, opts = {}) {
     try {
       const res = await fn();
       lastRes = res;
-      if (res.ok) return res;
-      if (!isRetryableStatus(res)) return res; // 4xx (except 429) — ไม่ retry
+      if (res.ok) return res; // สำเร็จ — คืนทันที
+      if (!isRetryableStatus(res)) return res; // 4xx (except 429) — ไม่ retry คืน response เดิม
       lastErr = new Error(`HTTP ${res.status}`);
     } catch (err) {
       lastErr = err;
@@ -64,11 +67,11 @@ export async function fetchWithRetry(fn, opts = {}) {
     }
 
     if (attempt < maxRetries) {
-      const wait = delayMs(attempt);
+      const wait = delayMs(attempt); // รอก่อน retry รอบถัดไป
       await new Promise((r) => setTimeout(r, wait));
     }
   }
 
-  if (lastRes) return lastRes;
+  if (lastRes) return lastRes; // retry หมดแล้ว — คืน response ล่าสุด
   throw lastErr || new Error('Retry exhausted');
 }

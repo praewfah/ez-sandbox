@@ -19,9 +19,10 @@
  * @property {string|null} [redeemCode]
  */
 
-const orders = new Map(); /** @type {Map<string, LocalOrder>} */
-const usedEzTransactionIds = new Set(); /** @type {Set<string>} — ใช้ไปแล้วทำให้ Local COMPLETED (One-to-one) */
-const availablePool = new Set(); /** @type {Set<string>} — ezTransactionIds ที่ AVAILABLE สำหรับ reuse */
+const orders = new Map(); /** @type {Map<string, LocalOrder>} — key: localOrderId, value: LocalOrder */
+const usedEzTransactionIds = new Set(); /** @type {Set<string>} — ezTransactionId ที่เคยใช้ทำให้ Local COMPLETED แล้ว (ไม่ reuse ตัวนี้) */
+/** Pool = คลัง ezTransactionId ที่พร้อม reuse — EZ order completed + มี redeem code แต่ Local order ที่เคยใช้ถูก CANCELLED ไป */
+const availablePool = new Set(); /** @type {Set<string>} */
 
 /**
  * @param {string} localOrderId
@@ -66,7 +67,7 @@ export function createLocalOrder({ localOrderId, localStatus, ezTransactionId, r
   };
   orders.set(localOrderId, order);
   if (localStatus === 'COMPLETED') {
-    usedEzTransactionIds.add(ezTransactionId);
+    usedEzTransactionIds.add(ezTransactionId); // ถ้า COMPLETED ต้อง mark ว่าใช้ ezTransactionId นี้แล้ว
   }
   return order;
 }
@@ -84,7 +85,7 @@ export function updateLocalOrder(localOrderId, localStatus, redeemCode = undefin
   order.updatedAt = new Date().toISOString();
   if (redeemCode !== undefined) order.redeemCode = redeemCode;
   if (localStatus === 'COMPLETED') {
-    usedEzTransactionIds.add(order.ezTransactionId);
+    usedEzTransactionIds.add(order.ezTransactionId); // mark ว่าใช้ transaction นี้แล้ว
   }
 }
 
@@ -95,11 +96,12 @@ export function getCandidateEzIdsForReuse() {
   const used = usedEzTransactionIds;
   const candidates = [];
   for (const order of orders.values()) {
+    // CANCELLED = ลูกค้ายกเลิก/ timeout — EZ order อาจยัง completed อยู่ จึง reuse ได้
     if (order.localStatus === 'CANCELLED' && order.ezTransactionId && !used.has(order.ezTransactionId)) {
       candidates.push(order.ezTransactionId);
     }
   }
-  return [...new Set(candidates)];
+  return [...new Set(candidates)]; // dedupe
 }
 
 /**
@@ -116,7 +118,7 @@ export function addToAvailablePool(ezTransactionId) {
  * @returns {string|null} ezTransactionId หรือ null ถ้า pool ว่าง
  */
 export function takeFromAvailablePool() {
-  const first = availablePool.values().next().value;
+  const first = availablePool.values().next().value; // ดึง element แรกจาก Set
   if (first !== undefined) {
     availablePool.delete(first);
     return first;

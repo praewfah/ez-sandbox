@@ -14,10 +14,11 @@ const POLL_INTERVAL_MS = config.pollIntervalSeconds * 1000;
 /**
  * Refresh available pool: scan Local Orders ที่ CANCELLED แล้วเช็ค EZ ว่าอันไหน completed + ดึง code ได้
  * เมื่อเจอ AVAILABLE ให้ใส่ ezTransactionId เข้า pool
+ * (pool = คลัง EZ orders ที่ซื้อไว้แล้วแต่ยังไม่ได้ใช้ — จาก order ที่ timeout/CANCELLED)
  */
 async function refreshAvailablePool() {
   const used = store.getUsedEzTransactionIds();
-  const candidates = store.getCandidateEzIdsForReuse();
+  const candidates = store.getCandidateEzIdsForReuse(); // ezTransactionId จาก CANCELLED orders
   for (const txId of candidates) {
     const ok = await ez.isEzOrderAvailable(txId, used);
     if (ok) store.addToAvailablePool(txId);
@@ -25,7 +26,7 @@ async function refreshAvailablePool() {
 }
 
 /**
- * สร้าง Local Order ใหม่ (สร้าง id เอง)
+ * สร้าง Local Order ใหม่ (สร้าง id เอง) — format: lo-{uuid}
  */
 function createOrderId() {
   return `lo-${randomUUID()}`;
@@ -34,6 +35,18 @@ function createOrderId() {
 /**
  * Create Order: reuse จาก pool ก่อน -> ไม่มีค่อยซื้อ EZ instant
  * ทุกครั้งให้ refresh pool (scan CANCELLED + เช็ค EZ) แล้ว reuse จาก pool ก่อนเสมอ
+ *
+ * ## Pool คืออะไร
+ * Pool (available pool) = คลัง ezTransactionId ที่ "พร้อม reuse"
+ * - มาจาก Local Orders ที่ CANCELLED (timeout/ยกเลิก) แต่ EZ order ฝั่ง supplier ยัง COMPLETED และมี redeem code อยู่
+ * - แทนที่จะทิ้ง — เก็บไว้ใช้กับ order ใหม่ได้ทันที (ไม่ต้องซื้อ EZ ใหม่ = เร็ว + ประหยัด)
+ * - เก็บใน orderStore.availablePool (Set ของ ezTransactionId)
+ *
+ * ## Flow สรุป
+ * 1. refreshAvailablePool() — scan CANCELLED orders, เช็ค EZ ว่า completed + มี code ไหม → ใส่เข้า pool
+ * 2. takeFromAvailablePool() — ดึงจาก pool ถ้ามี
+ * 3. ถ้า pool ว่าง → ซื้อ EZ instant ใหม่
+ *
  * @returns {{ id: string, status: 'PROCESSING'|'COMPLETED'|'CANCELLED' }}
  */
 export async function createOrder() {
@@ -91,7 +104,7 @@ function startPolling(localOrderId, ezTransactionId) {
 
   const tick = async () => {
     const order = store.getLocalOrder(localOrderId);
-    if (!order || order.localStatus !== 'PROCESSING') return; // already resolved
+    if (!order || order.localStatus !== 'PROCESSING') return; // already resolved (COMPLETED/CANCELLED)
 
     const elapsed = Date.now() - start;
     if (elapsed >= TIMEOUT_MS) {
@@ -109,19 +122,19 @@ function startPolling(localOrderId, ezTransactionId) {
         }
       }
     } catch (_) {
-      // retry next tick
+      // retry next tick — EZ API error จะลองใหม่รอบถัดไป
     }
 
-    setTimeout(tick, POLL_INTERVAL_MS);
+    setTimeout(tick, POLL_INTERVAL_MS); // schedule รอบถัดไป
   };
 
-  setTimeout(tick, POLL_INTERVAL_MS);
+  setTimeout(tick, POLL_INTERVAL_MS); // เริ่ม poll ครั้งแรกหลัง POLL_INTERVAL_MS
 }
 
 /**
- * Get Order (สถานะ + redeemCode)
+ * Get Order (สถานะ + redeemCode) — อ่านจาก store โดยตรง ไม่เรียก EZ
  * - CANCELLED -> status=CANCELLED, redeemCode=null
- * - PROCESSING -> อาจเรียก EZ เช็ค; ถ้า EZ completed ในกรอบ timeout -> อัปเป็น COMPLETED และคืน code
+ * - PROCESSING -> คืน PROCESSING (ไม่ refresh)
  * - COMPLETED -> status=COMPLETED, redeemCode มีค่า
  * @param {string} localOrderId
  * @returns {{ id: string, status: 'PROCESSING'|'COMPLETED'|'CANCELLED', redeemCode: string|null }}
@@ -172,7 +185,7 @@ export async function getOrderWithRefresh(localOrderId) {
     };
   }
 
-  // PROCESSING: เช็ค timeout ก่อน
+  // PROCESSING: เช็ค timeout ก่อน — ถ้าเกินแล้ว mark CANCELLED
   const createdAt = new Date(order.createdAt).getTime();
   const elapsed = (Date.now() - createdAt) / 1000;
   const stillInTimeout = elapsed < config.orderFulfillmentTimeoutSeconds;
@@ -192,7 +205,7 @@ export async function getOrderWithRefresh(localOrderId) {
       }
     }
   } catch (_) {
-    // keep PROCESSING
+    // keep PROCESSING — EZ error ไม่เปลี่ยนสถานะ
   }
 
   return { id: order.localOrderId, status: 'PROCESSING', redeemCode: null };
